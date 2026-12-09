@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { detectPitch } from "../pitch/yin";
 import { describeFrequency, type NoteInfo } from "../pitch/notes";
 import { NoiseFloor, rms } from "../pitch/noiseFloor";
+import { PitchTracker } from "../pitch/tracker";
 import { tuningFor, type Sensitivity } from "../pitch/sensitivity";
 
 export type MicStatus = "idle" | "requesting" | "denied" | "running";
@@ -68,6 +69,7 @@ export function useMicPitch(saPitchClass: number, sensitivity: Sensitivity) {
     lowpass.frequency.value = 2000;
     context.createMediaStreamSource(stream).connect(highpass).connect(lowpass).connect(analyser);
     const noise = new NoiseFloor();
+    const tracker = new PitchTracker();
     const frame = new Float32Array(FRAME_SIZE);
     history.current = [];
 
@@ -80,14 +82,15 @@ export function useMicPitch(saPitchClass: number, sensitivity: Sensitivity) {
       const tuning = tuningFor(sensitivityRef.current);
       noise.margin = tuning.margin;
       noise.minGate = tuning.minGate;
-      const result =
+      const detected =
         level >= noise.gate
           ? detectPitch(frame, context.sampleRate, { silenceRms: 0, threshold: tuning.yinThreshold })
           : null;
-      noise.update(level, result !== null);
-      if (result) {
+      noise.update(level, detected !== null);
+      const frequency = tracker.update(detected ? detected.frequency : null);
+      if (frequency !== null) {
         dropouts = 0;
-        const info = describeFrequency(result.frequency, saRef.current);
+        const info = describeFrequency(frequency, saRef.current);
         history.current.push({ time: now, midi: info.midi });
         setNote(info);
       } else {
