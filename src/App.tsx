@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { useMicPitch, type PitchSample } from "./audio/useMicPitch";
+import { useMicPitch, type MicStatus, type PitchSample } from "./audio/useMicPitch";
+import { ReferencePlayer } from "./audio/referenceTone";
 import { DEFAULT_SENSITIVITY, type Sensitivity } from "./pitch/sensitivity";
 import { sargamDevanagari, westernName } from "./pitch/notes";
-import { saMidi } from "./practice/exercises";
+import { ALL_SWARAS, saMidi } from "./practice/exercises";
 import { CentsMeter } from "./ui/CentsMeter";
 import { PitchCanvas } from "./ui/PitchCanvas";
 import { ExercisePanel } from "./ui/ExercisePanel";
@@ -29,6 +30,24 @@ const OCTAVE_OPTIONS: readonly { value: SaOctave; label: string }[] = [
   { value: 4, label: "Middle" },
   { value: 5, label: "Higher" },
 ];
+
+const MIC_STATUS_TEXT: Record<MicStatus, string> = {
+  idle: "Mic off",
+  requesting: "Waiting for mic…",
+  blocked: "Tap to enable audio",
+  denied: "Mic denied",
+  running: "Listening…",
+};
+
+const GRAPH_HINT: Record<Exclude<MicStatus, "running">, string> = {
+  idle: "Turn on the mic to see your pitch",
+  requesting: "Waiting for mic…",
+  blocked: "Tap to enable audio",
+  denied: "Microphone off — allow access to see your pitch",
+};
+
+// Seven ascending bars: the shuddha swara ladder in the logo mark.
+const LADDER_BARS = [7, 9, 11, 13, 15, 17, 19] as const;
 
 const clampPercent = (value: number) => Math.max(0, Math.min(100, value));
 
@@ -73,15 +92,18 @@ function loadSa(): SaSetting {
 function Logo() {
   return (
     <svg className="logo" viewBox="0 0 32 32" aria-hidden="true">
-      <rect width="32" height="32" rx="9" fill="#d6ae55" />
-      <path
-        d="M5 16c2.5 0 2.5-7 5-7s2.5 14 5 14 2.5-14 5-14 2.5 7 7 7"
-        fill="none"
-        stroke="#1c1606"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+      <rect className="logo-bg" width="32" height="32" rx="9" />
+      {LADDER_BARS.map((height, index) => (
+        <rect
+          key={index}
+          className="logo-bar"
+          x={5 + index * 3.3}
+          y={25.5 - height}
+          width={2.2}
+          height={height}
+          rx={1.1}
+        />
+      ))}
     </svg>
   );
 }
@@ -91,8 +113,14 @@ export function App() {
   const [sa, setSa] = useState<SaSetting>(loadSa);
   const [sensitivity, setSensitivity] = useState<Sensitivity>(loadSensitivity);
   const [targetMidi, setTargetMidi] = useState<number | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const [showNoVoice, setShowNoVoice] = useState(false);
   const sampleListenersRef = useRef<Set<(sample: PitchSample) => void>>(new Set());
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const playerRef = useRef<ReferencePlayer | null>(null);
+  const tuningRef = useRef<HTMLDetailsElement>(null);
+  const sensitivitySaveRef = useRef<number | null>(null);
+  const pendingSensitivityRef = useRef<Sensitivity | null>(null);
 
   const handleSample = useCallback((sample: PitchSample) => {
     for (const listener of sampleListenersRef.current) listener(sample);
@@ -105,18 +133,89 @@ export function App() {
     };
   }, []);
 
-  const { status, note, history, start, stop } = useMicPitch(
+  const { status, note, history, start, stop, resume } = useMicPitch(
     sa.pitchClass,
     sensitivity,
     handleSample,
   );
 
   const saMidiValue = saMidi(sa.pitchClass, sa.octave);
+  const saLabel = `${westernName(sa.pitchClass)}${sa.octave}`;
   const running = status === "running";
+  const hasNote = note !== null;
+  const needsHttpsHint = typeof window !== "undefined" && window.location.protocol !== "https:";
 
   useEffect(() => {
     if (!running) setTargetMidi(null);
   }, [running]);
+
+  // Announce mic state transitions only; note chatter is handled separately below.
+  useEffect(() => {
+    if (status === "running") setAnnouncement("Listening");
+    else if (status === "requesting") setAnnouncement("Waiting for microphone permission");
+    else if (status === "blocked") setAnnouncement("Tap to enable audio");
+    else if (status === "denied") setAnnouncement("Microphone unavailable");
+    else setAnnouncement("Microphone off");
+  }, [status]);
+
+  const liveNoteKey =
+    mode === "live" && status === "running" && note
+      ? `${note.nearestMidi}:${note.semitonesAboveSa}`
+      : null;
+  const liveNoteText = note ? `${note.sargam}, ${note.western}${note.octave}` : "";
+
+  // In Live mode announce a note only after it holds steady for ~800 ms.
+  useEffect(() => {
+    if (liveNoteKey === null || !liveNoteText) return;
+    const timer = window.setTimeout(() => setAnnouncement(liveNoteText), 800);
+    return () => window.clearTimeout(timer);
+  }, [liveNoteKey, liveNoteText]);
+
+  // Offer a recovery hint when the mic is listening but no voice arrives for ~3 s.
+  useEffect(() => {
+    if (status !== "running" || hasNote) {
+      setShowNoVoice(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowNoVoice(true), 3000);
+    return () => window.clearTimeout(timer);
+  }, [status, hasNote]);
+
+  useEffect(
+    () => () => {
+      playerRef.current?.close();
+      playerRef.current = null;
+      if (sensitivitySaveRef.current !== null) {
+        window.clearTimeout(sensitivitySaveRef.current);
+        sensitivitySaveRef.current = null;
+      }
+      const pending = pendingSensitivityRef.current;
+      if (pending) {
+        try {
+          localStorage.setItem(SENSITIVITY_KEY, JSON.stringify(pending));
+        } catch {
+          // storage unavailable: the setting just won't persist
+        }
+      }
+    },
+    [],
+  );
+
+  const persistSensitivity = (next: Sensitivity) => {
+    pendingSensitivityRef.current = next;
+    if (sensitivitySaveRef.current !== null) return;
+    sensitivitySaveRef.current = window.setTimeout(() => {
+      sensitivitySaveRef.current = null;
+      const pending = pendingSensitivityRef.current;
+      if (!pending) return;
+      pendingSensitivityRef.current = null;
+      try {
+        localStorage.setItem(SENSITIVITY_KEY, JSON.stringify(pending));
+      } catch {
+        // storage unavailable: the setting just won't persist
+      }
+    }, 200);
+  };
 
   const updateSensitivity = (patch: Partial<Sensitivity>) => {
     const next: Sensitivity = {
@@ -124,11 +223,7 @@ export function App() {
       tolerance: clampPercent(patch.tolerance ?? sensitivity.tolerance),
     };
     setSensitivity(next);
-    try {
-      localStorage.setItem(SENSITIVITY_KEY, JSON.stringify(next));
-    } catch {
-      // storage unavailable: the setting just won't persist
-    }
+    persistSensitivity(next);
   };
 
   const updateSa = (patch: Partial<SaSetting>) => {
@@ -137,6 +232,7 @@ export function App() {
       octave: patch.octave ?? sa.octave,
     };
     setSa(next);
+    setTargetMidi(null);
     try {
       localStorage.setItem(SA_KEY, JSON.stringify(next));
     } catch {
@@ -147,6 +243,8 @@ export function App() {
   const changeMode = (next: Mode) => {
     setMode(next);
     setTargetMidi(null);
+    const label = MODES.find((item) => item.id === next)?.label ?? next;
+    setAnnouncement(`${label} mode`);
   };
 
   const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -163,31 +261,64 @@ export function App() {
     tabRefs.current[nextIndex]?.focus();
   };
 
-  const swara = note ? sargamDevanagari(note.semitonesAboveSa) : null;
-  const announcement = note
-    ? `${note.sargam}, ${note.western}${note.octave}`
-    : status === "running"
-      ? "Listening"
+  const toggleMic = () => {
+    if (status === "running" || status === "requesting") stop();
+    else if (status === "blocked") void resume();
+    else void start();
+  };
+
+  const playSa = () => {
+    if (!playerRef.current) playerRef.current = new ReferencePlayer();
+    playerRef.current.playNote(saMidiValue, 1000);
+  };
+
+  const openMicTuning = () => {
+    const details = tuningRef.current;
+    if (!details) return;
+    details.open = true;
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    details.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
+    details.querySelector("summary")?.focus({ preventScroll: true });
+  };
+
+  const micLabel =
+    status === "running"
+      ? "Stop mic"
       : status === "requesting"
-        ? "Waiting for microphone permission"
-        : status === "denied"
-          ? "Microphone unavailable"
-          : "Microphone off";
+        ? "Cancel"
+        : status === "blocked"
+          ? "Enable audio"
+          : "Turn on mic";
+  const micIsPrimary = status === "idle" || status === "blocked";
+
+  const swara = note ? sargamDevanagari(note.semitonesAboveSa) : null;
+  const statusText = MIC_STATUS_TEXT[status];
+  const showYouSang = mode !== "live" && (running || note !== null);
+  const meterCents = note
+    ? mode === "live" || targetMidi === null
+      ? note.cents
+      : (note.midi - targetMidi) * 100
+    : null;
 
   return (
     <div className="app">
+      <a className="skip-link" href="#main">
+        Skip to practice
+      </a>
       <header className="topbar">
         <div className="brand">
           <Logo />
           <h1>Singing Tutor</h1>
         </div>
-        {running ? (
-          <button className="btn ghost" onClick={stop}>
-            Stop mic
-          </button>
-        ) : (
-          <button className="btn primary" onClick={start} disabled={status === "requesting"}>
-            {status === "requesting" ? "Waiting for mic…" : "Start singing"}
+        {status !== "denied" && (
+          <button
+            type="button"
+            className={`btn ${micIsPrimary ? "primary" : "ghost"}`}
+            onClick={toggleMic}
+          >
+            {micLabel}
           </button>
         )}
       </header>
@@ -198,10 +329,11 @@ export function App() {
             <strong>Can't reach the microphone</strong>
             <p>
               Allow microphone access for this site in your browser settings and check that a mic is
-              connected. On a phone the page must be opened over https.
+              connected.
+              {needsHttpsHint ? " On a phone the page must be opened over https." : ""}
             </p>
           </div>
-          <button className="btn ghost" onClick={start}>
+          <button type="button" className="btn ghost" onClick={() => void start()}>
             Try again
           </button>
         </div>
@@ -231,14 +363,15 @@ export function App() {
         </div>
       </nav>
 
-      <main className="layout">
+      <main id="main" className="layout" tabIndex={-1}>
         <div className="side">
-          <section className="panel now">
+          <section className="panel now" aria-label="Your note">
             <div className="readout">
+              {showYouSang && <span className="readout-label">You sang</span>}
               {swara && note ? (
                 <>
                   <div className="swara">
-                    <span>{swara.letter}</span>
+                    <span lang="hi">{swara.letter}</span>
                     {swara.variant && (
                       <sup className="variant" title={swara.variant}>
                         {swara.variant === "komal" ? "♭" : "♯"}
@@ -256,12 +389,30 @@ export function App() {
                 </>
               ) : (
                 <>
-                  <div className="swara idle">{running ? "–" : "सा"}</div>
-                  <div className="latin muted">{running ? "Listening…" : "Ready"}</div>
+                  <div className="swara idle" lang={running ? undefined : "hi"}>
+                    {running ? "–" : "सा"}
+                  </div>
+                  <div className="latin muted">{statusText}</div>
                 </>
               )}
             </div>
-            <CentsMeter cents={note ? note.cents : null} />
+            <CentsMeter cents={meterCents} />
+            <div className="sa-current">
+              <span>
+                Sa = <strong>{saLabel}</strong>
+              </span>
+              <button type="button" className="btn ghost small" onClick={playSa}>
+                Hear Sa
+              </button>
+            </div>
+            {showNoVoice && status === "running" && (
+              <div className="recovery">
+                <p>No voice yet — sing louder or raise mic sensitivity</p>
+                <button type="button" className="btn ghost small" onClick={openMicTuning}>
+                  Open mic tuning
+                </button>
+              </div>
+            )}
           </section>
 
           <div
@@ -290,12 +441,15 @@ export function App() {
             )}
           </div>
 
-          <section className="panel settings" aria-label="Settings">
+          <section className="panel settings" aria-labelledby="settings-title">
+            <h2 id="settings-title" className="panel-title">
+              Settings
+            </h2>
             <fieldset>
               <legend>Sa</legend>
               <p className="help">Your base note. Every swara is placed relative to it.</p>
               <div className="sa-grid">
-                {Array.from({ length: 12 }, (_, pc) => (
+                {ALL_SWARAS.map((pc) => (
                   <label key={pc} className={pc === sa.pitchClass ? "chip on" : "chip"}>
                     <input
                       type="radio"
@@ -327,19 +481,23 @@ export function App() {
                       checked={option.value === sa.octave}
                       onChange={() => updateSa({ octave: option.value })}
                     />
-                    <span className="seg-num">{option.value}</span>
-                    <span className="seg-word">{option.label}</span>
+                    <span className="seg-word">
+                      {`${westernName(sa.pitchClass)}${option.value} · ${option.label}`}
+                    </span>
                   </label>
                 ))}
               </div>
             </fieldset>
 
-            <details open>
+            <details ref={tuningRef}>
               <summary>Mic tuning</summary>
               <div className="sliders">
+                <p className="hint">
+                  Use headphones when playing reference tones so the mic hears only your voice.
+                </p>
                 <label>
                   <span className="slider-title">
-                    <span>Quiet-voice sensitivity</span>
+                    <span>Mic sensitivity</span>
                     <span className="hint">Higher hears softer singing</span>
                   </span>
                   <input
@@ -352,8 +510,8 @@ export function App() {
                 </label>
                 <label>
                   <span className="slider-title">
-                    <span>Pitch tolerance</span>
-                    <span className="hint">Higher accepts rougher notes, with more false hits</span>
+                    <span>Note tolerance</span>
+                    <span className="hint">Higher accepts wider pitch errors</span>
                   </span>
                   <input
                     type="range"
@@ -368,17 +526,34 @@ export function App() {
           </section>
         </div>
 
-        <section className="panel graph">
-          <PitchCanvas history={history} saPitchClass={sa.pitchClass} targetMidi={targetMidi} />
-          {!running && (
-            <div className="graph-empty">
-              <p>
-                {status === "requesting"
-                  ? "Waiting for microphone permission…"
-                  : "Press Start singing, then hold a steady note."}
-              </p>
-            </div>
-          )}
+        <section
+          className="panel graph"
+          aria-label="Pitch graph showing your voice against the target and in-tune band"
+        >
+          <PitchCanvas
+            history={history}
+            saPitchClass={sa.pitchClass}
+            saMidi={saMidiValue}
+            targetMidi={targetMidi}
+            running={running}
+          />
+          <div className="graph-legend">
+            <span className="graph-key">
+              <span className="graph-swatch voice" aria-hidden="true" />
+              Your voice
+            </span>
+            {targetMidi !== null && (
+              <span className="graph-key">
+                <span className="graph-swatch target" aria-hidden="true" />
+                Target
+              </span>
+            )}
+            <span className="graph-key">
+              <span className="graph-swatch band" aria-hidden="true" />
+              In tune
+            </span>
+          </div>
+          {status !== "running" && <div className="graph-hint">{GRAPH_HINT[status]}</div>}
         </section>
       </main>
 

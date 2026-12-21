@@ -59,6 +59,17 @@ export function sargamName(semitonesAboveSa: number): string {
   return SARGAM[mod12(semitonesAboveSa)];
 }
 
+export function sargamOctaveMark(semitone: number): string {
+  const octave = Math.floor(semitone / 12);
+  if (octave <= 0) return "";
+  if (octave === 1) return "′";
+  return "″";
+}
+
+export function sargamWithOctave(semitone: number): string {
+  return sargamName(semitone) + sargamOctaveMark(semitone);
+}
+
 /** @param saPitchClass 0-11, where 0 = C. */
 export function describeFrequency(frequency: number, saPitchClass: number): NoteInfo {
   const midi = frequencyToMidi(frequency);

@@ -1,19 +1,31 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PitchSample } from "../audio/useMicPitch";
 import { ReferencePlayer } from "../audio/referenceTone";
-import { sargamDevanagari, sargamName, westernName } from "../pitch/notes";
 import {
+  sargamDevanagari,
+  sargamName,
+  sargamOctaveMark,
+  sargamWithOctave,
+  westernName,
+} from "../pitch/notes";
+import {
+  ALL_SWARAS,
   ExerciseSession,
   SCALES,
-  SHUDDHA_SWARAS,
   buildNoteExercise,
   buildScaleExercise,
   type ExerciseSnapshot,
+  type TargetNote,
 } from "../practice/exercises";
 import { ON_PITCH_CENTS } from "../practice/scoring";
 import { CentsMeter } from "./CentsMeter";
 
 type ExerciseKind = "note" | "scale";
+type FeedbackTone = "muted" | "good" | "off";
+
+const PREVIEW_NOTE_MS = 550;
+const PREVIEW_SINGLE_MS = 700;
+const PREVIEW_GAP_MS = 60;
 
 interface Props {
   saPitchClass: number;
@@ -39,10 +51,23 @@ function scoreTone(score: number | null): string {
   return "off";
 }
 
+function variantMark(variant: "komal" | "tivra" | null): string {
+  if (variant === "komal") return "♭";
+  if (variant === "tivra") return "♯";
+  return "";
+}
+
+function targetAnnouncement(target: TargetNote): string {
+  const octave = Math.floor(target.midi / 12) - 1;
+  return `Target ${sargamName(target.semitone)}${sargamOctaveMark(target.semitone)}, ${westernName(target.midi)}${octave}`;
+}
+
 export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }: Props) {
   const [kind, setKind] = useState<ExerciseKind>("note");
-  const [swara, setSwara] = useState<number>(SHUDDHA_SWARAS[0] ?? 0);
+  const [swara, setSwara] = useState<number>(ALL_SWARAS[0] ?? 0);
   const [scaleId, setScaleId] = useState<string>(SCALES[0]?.id ?? "");
+  const [playing, setPlaying] = useState(false);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
 
   const scale = useMemo(() => SCALES.find((s) => s.id === scaleId) ?? SCALES[0]!, [scaleId]);
   const targets = useMemo(
@@ -58,9 +83,39 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
   const runningRef = useRef(running);
   runningRef.current = running;
   const playerRef = useRef<ReferencePlayer | null>(null);
+  const playingRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  const scaleScrollRef = useRef<HTMLDivElement>(null);
+  const scaleNoteRefs = useRef<(HTMLDivElement | null)[]>([]);
+
+  const clearPreviewTimers = useCallback(() => {
+    for (const id of timersRef.current) window.clearTimeout(id);
+    timersRef.current = [];
+  }, []);
+
+  const stopPlayback = useCallback(() => {
+    clearPreviewTimers();
+    playerRef.current?.stop();
+    playingRef.current = false;
+    setPlaying(false);
+    setPreviewIndex(null);
+  }, [clearPreviewTimers]);
+
+  const scheduleTimer = (fn: () => void, delayMs: number) => {
+    const id = window.setTimeout(fn, delayMs);
+    timersRef.current.push(id);
+  };
+
+  const finishPreview = () => {
+    timersRef.current = [];
+    playingRef.current = false;
+    setPlaying(false);
+    setPreviewIndex(null);
+  };
 
   // Create a fresh session whenever the exercise changes or the mic stops/starts.
   useEffect(() => {
+    stopPlayback();
     const session = new ExerciseSession(targets, { onPitchCents: ON_PITCH_CENTS });
     sessionRef.current = session;
     const initial = session.snapshot;
@@ -72,13 +127,13 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
         lastReportedRef.current = null;
       }
     };
-  }, [targets, running]);
+  }, [targets, running, stopPlayback]);
 
   // Feed mic samples straight into the session; only meaningful changes reach React.
   useEffect(
     () =>
       subscribeSample((sample) => {
-        if (!runningRef.current) return;
+        if (!runningRef.current || playingRef.current) return;
         const session = sessionRef.current;
         if (!session) return;
         const next = session.update(sample.midi, sample.timeMs);
@@ -93,37 +148,112 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
   // Tell the graph which pitch to draw as the target.
   useEffect(() => () => onTargetMidi(null), [onTargetMidi]);
   useEffect(() => {
+    if (previewIndex !== null) {
+      const target = targets[previewIndex];
+      onTargetMidi(target ? target.midi : null);
+      return;
+    }
     if (!running || snapshot.status !== "active") {
       onTargetMidi(null);
       return;
     }
     const target = targets[snapshot.currentIndex];
     onTargetMidi(target ? target.midi : null);
-  }, [running, snapshot.status, snapshot.currentIndex, targets, onTargetMidi]);
+  }, [previewIndex, running, snapshot.status, snapshot.currentIndex, targets, onTargetMidi]);
 
   useEffect(
     () => () => {
+      clearPreviewTimers();
+      playingRef.current = false;
       playerRef.current?.close();
       playerRef.current = null;
     },
-    [],
+    [clearPreviewTimers],
   );
 
+  // Reset the mini timeline's horizontal scroll when the exercise changes or restarts.
+  useEffect(() => {
+    if (scaleScrollRef.current) scaleScrollRef.current.scrollLeft = 0;
+  }, [targets, running]);
+
+  const previewTarget = previewIndex !== null ? targets[previewIndex] : undefined;
+  const currentIndex = Math.min(snapshot.currentIndex, Math.max(0, targets.length - 1));
+  const activeTarget = snapshot.status === "active" ? targets[currentIndex] : undefined;
+  const currentTarget = previewTarget ?? activeTarget;
+  const dev = currentTarget ? sargamDevanagari(currentTarget.semitone) : null;
+  const activeIndex =
+    previewIndex !== null
+      ? previewIndex
+      : snapshot.status === "active"
+        ? currentIndex
+        : null;
+
+  // Keep the active scale note in view without ever moving the page.
+  useEffect(() => {
+    const container = scaleScrollRef.current;
+    if (!container || activeIndex === null) return;
+    const note = scaleNoteRefs.current[activeIndex];
+    if (!note) return;
+    const containerRect = container.getBoundingClientRect();
+    const noteRect = note.getBoundingClientRect();
+    const noteLeft = container.scrollLeft + (noteRect.left - containerRect.left);
+    const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+    const centered = noteLeft - (container.clientWidth - noteRect.width) / 2;
+    const left = Math.max(0, Math.min(maxLeft, centered));
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({
+      left,
+      top: container.scrollTop,
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
+  }, [activeIndex]);
+
+  const resetSessionHold = () => {
+    const session = sessionRef.current;
+    if (!session) return;
+    const next = session.update(null, performance.now());
+    const prev = lastReportedRef.current;
+    if (prev && !exerciseChanged(prev, next)) return;
+    lastReportedRef.current = next;
+    setSnapshot(next);
+  };
+
   const playTarget = () => {
+    if (playingRef.current) {
+      stopPlayback();
+      return;
+    }
+    const firstTarget = targets[0];
+    if (!firstTarget) return;
     if (!playerRef.current) playerRef.current = new ReferencePlayer();
     const player = playerRef.current;
+    resetSessionHold();
+    playingRef.current = true;
+    setPlaying(true);
+    setPreviewIndex(0);
+
     if (targets.length === 1) {
-      player.playNote(targets[0].midi, 700);
-    } else {
-      player.playSequence(
-        targets.map((t) => ({ midi: t.midi, durationMs: 550 })),
-        { gapMs: 60 },
-      );
+      player.playNote(firstTarget.midi, PREVIEW_SINGLE_MS);
+      scheduleTimer(finishPreview, PREVIEW_SINGLE_MS);
+      return;
     }
+
+    const notes = targets.map((target) => ({
+      midi: target.midi,
+      durationMs: PREVIEW_NOTE_MS,
+    }));
+    const total = player.playSequence(notes, { gapMs: PREVIEW_GAP_MS });
+    for (let i = 1; i < targets.length; i++) {
+      scheduleTimer(() => setPreviewIndex(i), i * (PREVIEW_NOTE_MS + PREVIEW_GAP_MS));
+    }
+    scheduleTimer(finishPreview, total);
   };
 
   const restart = () => {
-    playerRef.current?.stop();
+    stopPlayback();
+    if (scaleScrollRef.current) scaleScrollRef.current.scrollLeft = 0;
     const session = sessionRef.current;
     if (!session) return;
     session.reset();
@@ -133,36 +263,60 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
   };
 
   let feedback: string;
-  let feedbackTone: "muted" | "good" | "off";
-  if (!running) {
-    feedback = "Press Start singing to begin.";
+  let feedbackTone: FeedbackTone;
+  if (playing) {
+    feedback = "Playing...";
+    feedbackTone = "muted";
+  } else if (!running) {
+    feedback = "Turn on the mic above to begin.";
     feedbackTone = "muted";
   } else if (snapshot.cents === null) {
-    feedback = "Listening…";
+    feedback = "Listening...";
     feedbackTone = "muted";
   } else if (snapshot.onPitch) {
-    feedback = "On pitch";
+    feedback = snapshot.holdProgress >= 1 ? "On pitch" : "On pitch - keep holding";
     feedbackTone = "good";
   } else if (snapshot.cents < 0) {
-    feedback = `Flat −${Math.round(Math.abs(snapshot.cents))} cents`;
+    feedback = `Flat -${Math.round(Math.abs(snapshot.cents))} cents`;
     feedbackTone = "off";
   } else {
     feedback = `Sharp +${Math.round(snapshot.cents)} cents`;
     feedbackTone = "off";
   }
 
-  const currentIndex = Math.min(snapshot.currentIndex, Math.max(0, targets.length - 1));
-  const currentTarget =
-    snapshot.status === "active" ? targets[currentIndex] : targets[targets.length - 1];
-  const dev = currentTarget ? sargamDevanagari(currentTarget.semitone) : null;
+  // Coarse live feedback: only changes on state transitions, never every cents frame.
+  let liveFeedback: string;
+  if (playing) {
+    liveFeedback = "Playing reference tone.";
+  } else if (!running) {
+    liveFeedback = "Turn on the mic above to begin.";
+  } else if (snapshot.status === "complete") {
+    liveFeedback =
+      snapshot.accuracy === null
+        ? "Exercise complete."
+        : `Exercise complete. Accuracy ${Math.round(snapshot.accuracy)} percent.`;
+  } else if (snapshot.cents === null) {
+    liveFeedback = "Listening";
+  } else if (snapshot.onPitch) {
+    liveFeedback = snapshot.holdProgress >= 1 ? "On pitch" : "On pitch - keep holding";
+  } else {
+    liveFeedback = snapshot.cents < 0 ? "Flat" : "Sharp";
+  }
+
+  const targetLive = currentTarget ? targetAnnouncement(currentTarget) : "";
   const holdPct = Math.round(Math.max(0, Math.min(1, snapshot.holdProgress)) * 100);
 
   return (
     <section className="panel exercise" aria-label="Exercise">
       <div className="panel-head">
         <h2 className="panel-title">Exercise</h2>
-        <button type="button" className="btn small" onClick={playTarget}>
-          Hear target
+        <button
+          type="button"
+          className="btn small"
+          onClick={playTarget}
+          aria-pressed={playing}
+        >
+          {playing ? "Stop" : "Hear target"}
         </button>
       </div>
 
@@ -187,7 +341,7 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
 
       {kind === "note" ? (
         <div className="swara-grid" role="group" aria-label="Target swara">
-          {SHUDDHA_SWARAS.map((semitone) => {
+          {ALL_SWARAS.map((semitone) => {
             const label = sargamDevanagari(semitone);
             const on = swara === semitone;
             return (
@@ -198,7 +352,14 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
                 aria-pressed={on}
                 onClick={() => setSwara(semitone)}
               >
-                <span className="chip-deva">{label.letter}</span>
+                <span className="chip-deva" lang="hi">
+                  {label.letter}
+                  {label.variant && (
+                    <sup className="chip-variant" aria-hidden="true">
+                      {variantMark(label.variant)}
+                    </sup>
+                  )}
+                </span>
                 <span className="chip-label">{sargamName(semitone)}</span>
               </button>
             );
@@ -223,6 +384,56 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
         </div>
       )}
 
+      {targets.length > 1 && (
+        <div
+          className="melody-timeline-scroll"
+          ref={scaleScrollRef}
+          tabIndex={0}
+          role="region"
+          aria-label="Scale notes timeline"
+        >
+          <div className="melody-timeline" role="list" aria-label="Scale notes">
+            {targets.map((target, i) => {
+              const label = sargamDevanagari(target.semitone);
+              const score = i < snapshot.scores.length ? (snapshot.scores[i] ?? null) : null;
+              const isActive = activeIndex === i;
+              const isCompleted = i < snapshot.scores.length;
+              const classes = ["melody-note"];
+              if (isActive) {
+                classes.push("active");
+              } else if (isCompleted) {
+                classes.push("done");
+                const tone = scoreTone(score);
+                if (tone) classes.push(tone);
+              } else {
+                classes.push("upcoming");
+              }
+              return (
+                <div
+                  key={i}
+                  ref={(el) => {
+                    scaleNoteRefs.current[i] = el;
+                  }}
+                  role="listitem"
+                  aria-current={isActive ? "step" : undefined}
+                  className={classes.join(" ")}
+                  style={{ flexGrow: 1 }}
+                >
+                  <span className="melody-letter" lang="hi">
+                    {label.letter}
+                    {label.variant ? variantMark(label.variant) : ""}
+                  </span>
+                  <span className="melody-sargam">{sargamWithOctave(target.semitone)}</span>
+                  {isCompleted && score !== null && (
+                    <span className="melody-score">{score}</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {snapshot.status === "complete" ? (
         <div className="result">
           <p className="result-label">Accuracy</p>
@@ -232,10 +443,21 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
           <div className="score-chips">
             {snapshot.scores.map((score, i) => {
               const target = targets[i];
+              const label = target ? sargamDevanagari(target.semitone) : null;
               return (
                 <span key={i} className={`score-chip ${scoreTone(score)}`}>
                   <span className="score-chip-note">
-                    {target ? sargamName(target.semitone) : i + 1}
+                    {target && label ? (
+                      <>
+                        <span lang="hi">
+                          {label.letter}
+                          {label.variant ? variantMark(label.variant) : ""}
+                        </span>{" "}
+                        {sargamWithOctave(target.semitone)}
+                      </>
+                    ) : (
+                      i + 1
+                    )}
                   </span>
                   <span className="score-chip-value">{score}</span>
                 </span>
@@ -248,19 +470,20 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
         </div>
       ) : (
         <>
-          <div className="target-readout" aria-label="Target note">
+          <div className="target-readout" role="group" aria-label="Target note">
             {currentTarget && dev ? (
               <>
+                <span className="readout-label">Target</span>
                 <div className="swara target-swara">
-                  <span>{dev.letter}</span>
+                  <span lang="hi">{dev.letter}</span>
                   {dev.variant && (
                     <sup className="variant" title={dev.variant}>
-                      {dev.variant === "komal" ? "♭" : "♯"}
+                      {variantMark(dev.variant)}
                     </sup>
                   )}
                 </div>
                 <div className="latin">
-                  <span className="latin-sargam">{sargamName(currentTarget.semitone)}</span>
+                  <span className="latin-sargam">{sargamWithOctave(currentTarget.semitone)}</span>
                   <span className="dot" />
                   <span>
                     {westernName(currentTarget.midi)}
@@ -270,9 +493,10 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
               </>
             ) : null}
           </div>
-          <CentsMeter cents={snapshot.cents} />
+          <CentsMeter cents={playing ? null : snapshot.cents} />
           <p className={`feedback ${feedbackTone}`}>{feedback}</p>
           <div className="hold-row">
+            <span className="hold-label">Hold</span>
             <div
               className="hold-bar"
               role="progressbar"
@@ -283,12 +507,14 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
             >
               <span style={{ width: `${holdPct}%` }} />
             </div>
-            <span className="note-count">
-              Note {Math.min(snapshot.currentIndex + 1, targets.length)} of {targets.length}
-            </span>
+            {targets.length > 1 && (
+              <span className="note-count">
+                Note {Math.min(snapshot.currentIndex + 1, targets.length)} of {targets.length}
+              </span>
+            )}
           </div>
           <div className="panel-actions">
-            <button type="button" className="btn ghost" onClick={restart}>
+            <button type="button" className="btn ghost" onClick={restart} disabled={!running}>
               Restart
             </button>
           </div>
@@ -296,9 +522,7 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
       )}
 
       <div className="sr-only" aria-live="polite">
-        {snapshot.status === "complete"
-          ? `Exercise complete. Accuracy ${Math.round(snapshot.accuracy ?? 0)} percent.`
-          : ""}
+        <span>{targetLive}</span> <span>{liveFeedback}</span>
       </div>
     </section>
   );

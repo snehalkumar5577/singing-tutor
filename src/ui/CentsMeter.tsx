@@ -9,22 +9,30 @@ export function CentsMeter({ cents }: { cents: number | null }) {
   const rounded = cents === null ? null : Math.round(cents);
 
   let value = "\u00a0";
+  let label = "No pitch";
   if (rounded !== null) {
-    if (inTune) value = "On pitch";
-    else if (Math.abs(rounded) > SCORE_RANGE_CENTS) value = rounded > 0 ? "Too high" : "Too low";
-    else value = `${rounded > 0 ? "+" : ""}${rounded} cents`;
+    if (inTune) {
+      value = "On pitch";
+      label = "On pitch";
+    } else if (Math.abs(rounded) > SCORE_RANGE_CENTS) {
+      value = rounded > 0 ? "Too high" : "Too low";
+      label = rounded > 0 ? "Too high" : "Too low";
+    } else {
+      value = `${rounded > 0 ? "+" : ""}${rounded} cents`;
+      label = `${Math.abs(rounded)} cents ${rounded > 0 ? "sharp" : "flat"}`;
+    }
   }
 
   return (
-    <div className={`meter ${state}`} role="img" aria-label={rounded === null ? "No pitch" : `${rounded} cents`}>
-      <div className="meter-track">
+    <div className={`meter ${state}`} role="img" aria-label={label}>
+      <div className="meter-track" aria-hidden="true">
         <span className="meter-zone" />
         {TICKS.map((t) => (
           <span key={t} className={`tick${t === 0 ? " centre" : ""}`} style={{ left: `${50 + t}%` }} />
         ))}
         <span className="needle" style={{ left: `${50 + clamped}%` }} />
       </div>
-      <div className="meter-caption">
+      <div className="meter-caption" aria-hidden="true">
         <span>Flat</span>
         <span className="meter-value">{value}</span>
         <span>Sharp</span>

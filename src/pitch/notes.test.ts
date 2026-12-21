@@ -4,7 +4,35 @@ import {
   frequencyToMidi,
   midiToFrequency,
   sargamDevanagari,
+  sargamOctaveMark,
+  sargamWithOctave,
 } from "./notes";
+
+describe("sargamOctaveMark", () => {
+  it("marks octaves above the middle register", () => {
+    expect(sargamOctaveMark(0)).toBe("");
+    expect(sargamOctaveMark(11)).toBe("");
+    expect(sargamOctaveMark(12)).toBe("′");
+    expect(sargamOctaveMark(24)).toBe("″");
+    expect(sargamOctaveMark(25)).toBe("″");
+  });
+
+  it("leaves negative semitones unmarked", () => {
+    expect(sargamOctaveMark(-1)).toBe("");
+    expect(sargamOctaveMark(-12)).toBe("");
+  });
+});
+
+describe("sargamWithOctave", () => {
+  it("combines the sargam name with its octave mark", () => {
+    expect(sargamWithOctave(0)).toBe("Sa");
+    expect(sargamWithOctave(11)).toBe("Ni");
+    expect(sargamWithOctave(12)).toBe("Sa′");
+    expect(sargamWithOctave(24)).toBe("Sa″");
+    expect(sargamWithOctave(25)).toBe("Re♭″");
+    expect(sargamWithOctave(-1)).toBe("Ni");
+  });
+});
 
 describe("describeFrequency", () => {
   it("names A4 exactly", () => {

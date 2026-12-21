@@ -18,8 +18,14 @@ const SIMPLE: Melody = {
 };
 
 describe("melodies", () => {
-  it("bundles the three public-domain melodies", () => {
-    expect(MELODIES.map((m) => m.id)).toEqual(["twinkle", "ode-to-joy", "sargam"]);
+  it("bundles the five melodies", () => {
+    expect(MELODIES.map((m) => m.id)).toEqual([
+      "twinkle",
+      "ode-to-joy",
+      "sargam",
+      "bilawal-palte",
+      "bhupali",
+    ]);
     for (const melody of MELODIES) {
       expect(melody.notes.length).toBeGreaterThan(0);
       for (const note of melody.notes) {
@@ -127,16 +133,29 @@ describe("MelodySession", () => {
     expect(silent.accuracy).toBeNull();
 
     const sung = session.update(60.25, 200);
-    // Only the sung sample counts: 25 cents => 50.
+    // Only the sung sample counts: 25 cents => 50. The unsung note counts as 0.
     expect(sung.scores).toEqual([50, null]);
-    expect(sung.accuracy).toBe(50);
+    expect(sung.accuracy).toBe(25);
 
     const silentSecond = session.update(null, 600);
     expect(silentSecond.index).toBe(1);
     expect(silentSecond.cents).toBeNull();
     expect(silentSecond.onPitch).toBe(false);
     expect(silentSecond.scores).toEqual([50, null]);
-    expect(silentSecond.accuracy).toBe(50);
+    expect(silentSecond.accuracy).toBe(25);
+  });
+
+  it("counts skipped notes as zero when the melody ends", () => {
+    const session = new MelodySession(SIMPLE, 60);
+    session.start(0);
+
+    // Note 0 (Sa) exactly in tune => 100.
+    session.update(60, 100);
+    // Skip note 1 entirely (silence) and run to completion.
+    const done = session.update(null, 1500);
+    expect(done.done).toBe(true);
+    expect(done.scores).toEqual([100, null]);
+    expect(done.accuracy).toBe(50);
   });
 
   it("uses the configured on-pitch tolerance", () => {
