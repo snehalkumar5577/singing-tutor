@@ -43,6 +43,10 @@ export function frequencyToMidi(frequency: number): number {
   return 69 + 12 * Math.log2(frequency / 440);
 }
 
+export function midiToFrequency(midi: number): number {
+  return 440 * 2 ** ((midi - 69) / 12);
+}
+
 export function mod12(n: number): number {
   return ((n % 12) + 12) % 12;
 }
