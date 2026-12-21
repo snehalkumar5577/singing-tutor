@@ -23,10 +23,13 @@ const COLORS = {
 interface Props {
   history: MutableRefObject<HistoryPoint[]>;
   saPitchClass: number;
+  targetMidi?: number | null;
 }
 
-export function PitchCanvas({ history, saPitchClass }: Props) {
+export function PitchCanvas({ history, saPitchClass, targetMidi = null }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const targetMidiRef = useRef<number | null>(targetMidi);
+  targetMidiRef.current = targetMidi;
 
   useEffect(() => {
     const canvas = canvasRef.current!;
@@ -44,10 +47,23 @@ export function PitchCanvas({ history, saPitchClass }: Props) {
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const latest = [...history.current].reverse().find((p) => p.midi !== null)?.midi;
-      if (latest != null && Math.abs(latest - center) > DEAD_ZONE) {
-        const edge = center + Math.sign(latest - center) * DEAD_ZONE;
-        center += (latest - edge) * 0.1;
+      let latest: number | null = null;
+      for (let i = history.current.length - 1; i >= 0; i--) {
+        const midi = history.current[i].midi;
+        if (midi !== null) {
+          latest = midi;
+          break;
+        }
+      }
+      const target = targetMidiRef.current;
+      if (latest !== null) {
+        if (Math.abs(latest - center) > DEAD_ZONE) {
+          const edge = center + Math.sign(latest - center) * DEAD_ZONE;
+          center += (latest - edge) * 0.1;
+        }
+      } else if (target !== null && Math.abs(target - center) > 0.01) {
+        // No recent pitch: ease toward the current target so it stays visible.
+        center += (target - center) * 0.08;
       }
       const low = center - SPAN / 2;
       const y = (midi: number) => height - PAD - ((midi - low) / SPAN) * (height - 2 * PAD);
@@ -57,7 +73,8 @@ export function PitchCanvas({ history, saPitchClass }: Props) {
       ctx.textBaseline = "middle";
 
       // Highlight the row of the note being sung.
-      const current = history.current[history.current.length - 1]?.midi ?? null;
+      const lastPoint = history.current[history.current.length - 1];
+      const current = lastPoint ? lastPoint.midi : null;
       if (current !== null) {
         const row = Math.round(current);
         ctx.fillStyle = COLORS.band;
@@ -84,6 +101,23 @@ export function PitchCanvas({ history, saPitchClass }: Props) {
         ctx.font = '11px "Instrument Sans", sans-serif';
         ctx.textAlign = "right";
         ctx.fillText(westernName(midi), GUTTER - 12, y(midi));
+      }
+
+      // Subtle target line with a small in-tune band.
+      if (target !== null) {
+        const ty = y(target);
+        ctx.fillStyle = "rgba(214, 174, 85, 0.12)";
+        ctx.fillRect(GUTTER, y(target + 0.5), width - GUTTER, y(target - 0.5) - y(target + 0.5));
+        ctx.save();
+        ctx.strokeStyle = COLORS.brass;
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.moveTo(GUTTER, ty);
+        ctx.lineTo(width, ty);
+        ctx.stroke();
+        ctx.restore();
       }
 
       const now = performance.now() / 1000;
@@ -123,5 +157,12 @@ export function PitchCanvas({ history, saPitchClass }: Props) {
     return () => cancelAnimationFrame(raf);
   }, [history, saPitchClass]);
 
-  return <canvas ref={canvasRef} className="pitch-canvas" aria-label="Pitch over the last few seconds" />;
+  return (
+    <canvas
+      ref={canvasRef}
+      className="pitch-canvas"
+      role="img"
+      aria-label="Pitch over the last few seconds"
+    />
+  );
 }
