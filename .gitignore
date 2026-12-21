@@ -1,3 +1,8 @@
 node_modules
 dist
 .thinkrail
+.DS_Store
+*.local
+.env*
+coverage
+*.tsbuildinfo
