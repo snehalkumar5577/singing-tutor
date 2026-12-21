@@ -1,4 +1,4 @@
-import { frequencyToMidi } from "./notes";
+import { frequencyToMidi, midiToFrequency } from "./notes";
 
 const ONSET_FRAMES = 4;
 /** Null frames tolerated inside one note before the tracker forgets it (~200 ms). */
@@ -7,8 +7,6 @@ const MAX_GAP = 12;
 const OCTAVE_CONFIRM_FRAMES = 10;
 /** How close (semitones) a jump must be to a whole octave to count as an octave error. */
 const OCTAVE_TOLERANCE = 1.5;
-
-const midiToFrequency = (midi: number) => 440 * 2 ** ((midi - 69) / 12);
 
 function octaveOffset(delta: number): number {
   const k = Math.round(delta / 12);

@@ -13,6 +13,11 @@ export interface HistoryPoint {
   midi: number | null;
 }
 
+export interface PitchSample {
+  timeMs: number;
+  midi: number | null;
+}
+
 export const HISTORY_SECONDS = 6;
 const FRAME_SIZE = 4096;
 // Frames without a pitch tolerated before showing "listening…", to avoid flicker.
@@ -22,7 +27,11 @@ const DROPOUT_FRAMES = 6;
  * Reads the microphone and reports the detected note each animation frame.
  * Pitch detection stays in ../pitch; this hook only wires audio to React.
  */
-export function useMicPitch(saPitchClass: number, sensitivity: Sensitivity) {
+export function useMicPitch(
+  saPitchClass: number,
+  sensitivity: Sensitivity,
+  onSample?: (sample: PitchSample) => void,
+) {
   const [status, setStatus] = useState<MicStatus>("idle");
   const [note, setNote] = useState<NoteInfo | null>(null);
   const history = useRef<HistoryPoint[]>([]);
@@ -30,12 +39,20 @@ export function useMicPitch(saPitchClass: number, sensitivity: Sensitivity) {
   saRef.current = saPitchClass;
   const sensitivityRef = useRef(sensitivity);
   sensitivityRef.current = sensitivity;
-  const stopRef = useRef<() => void>(() => {});
+  const onSampleRef = useRef(onSample);
+  onSampleRef.current = onSample;
+  // True from start() until stop()/unmount, including while getUserMedia is pending.
+  const activeRef = useRef(false);
+  // Generation token: bumping it invalidates any in-flight start().
+  const runRef = useRef(0);
+  const releaseRef = useRef<(() => void) | null>(null);
 
   const stop = useCallback(() => {
-    stopRef.current();
-    stopRef.current = () => {};
-    setNote(null);
+    activeRef.current = false;
+    runRef.current += 1;
+    releaseRef.current?.();
+    releaseRef.current = null;
+    setNote((prev) => (prev === null ? prev : null));
     setStatus("idle");
   }, []);
 
@@ -44,75 +61,129 @@ export function useMicPitch(saPitchClass: number, sensitivity: Sensitivity) {
       setStatus("denied");
       return;
     }
+    if (activeRef.current) return;
+    activeRef.current = true;
+    const run = ++runRef.current;
     setStatus("requesting");
+
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
       });
     } catch {
-      setStatus("denied");
+      if (run === runRef.current) {
+        activeRef.current = false;
+        setStatus("denied");
+      }
       return;
     }
 
-    const context = new AudioContext();
-    // iOS Safari can start the context suspended even after a tap.
-    await context.resume().catch(() => {});
-    const analyser = context.createAnalyser();
-    analyser.fftSize = FRAME_SIZE;
-    // Band-pass to the singing range: removes rumble/hum below and hiss above.
-    const highpass = context.createBiquadFilter();
-    highpass.type = "highpass";
-    highpass.frequency.value = 65;
-    const lowpass = context.createBiquadFilter();
-    lowpass.type = "lowpass";
-    lowpass.frequency.value = 2000;
-    context.createMediaStreamSource(stream).connect(highpass).connect(lowpass).connect(analyser);
-    const noise = new NoiseFloor();
-    const tracker = new PitchTracker();
-    const frame = new Float32Array(FRAME_SIZE);
-    history.current = [];
+    // stop() or unmount happened while the permission prompt was open.
+    if (run !== runRef.current || !activeRef.current) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
 
+    let context: AudioContext | null = null;
     let raf = 0;
-    let dropouts = DROPOUT_FRAMES;
-    const tick = () => {
-      analyser.getFloatTimeDomainData(frame);
-      const now = performance.now() / 1000;
-      const level = rms(frame);
-      const tuning = tuningFor(sensitivityRef.current);
-      noise.margin = tuning.margin;
-      noise.minGate = tuning.minGate;
-      const detected =
-        level >= noise.gate
-          ? detectPitch(frame, context.sampleRate, { silenceRms: 0, threshold: tuning.yinThreshold })
-          : null;
-      noise.update(level, detected !== null);
-      const frequency = tracker.update(detected ? detected.frequency : null);
-      if (frequency !== null) {
-        dropouts = 0;
-        const info = describeFrequency(frequency, saRef.current);
-        history.current.push({ time: now, midi: info.midi });
-        setNote(info);
-      } else {
-        dropouts++;
-        history.current.push({ time: now, midi: null });
-        if (dropouts >= DROPOUT_FRAMES) setNote(null);
+    try {
+      const ctx = new AudioContext();
+      context = ctx;
+      // iOS Safari can start the context suspended even after a tap.
+      await ctx.resume().catch(() => {});
+      if (run !== runRef.current || !activeRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        void ctx.close().catch(() => {});
+        return;
       }
-      const cutoff = now - HISTORY_SECONDS;
-      while (history.current.length && history.current[0].time < cutoff) history.current.shift();
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
 
-    stopRef.current = () => {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = FRAME_SIZE;
+      // Band-pass to the singing range: removes rumble/hum below and hiss above.
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 65;
+      const lowpass = ctx.createBiquadFilter();
+      lowpass.type = "lowpass";
+      lowpass.frequency.value = 2000;
+      ctx.createMediaStreamSource(stream).connect(highpass).connect(lowpass).connect(analyser);
+      const noise = new NoiseFloor();
+      const tracker = new PitchTracker();
+      const frame = new Float32Array(FRAME_SIZE);
+      history.current = [];
+
+      let dropouts = DROPOUT_FRAMES;
+      const tick = () => {
+        analyser.getFloatTimeDomainData(frame);
+        const nowMs = performance.now();
+        const now = nowMs / 1000;
+        const level = rms(frame);
+        const tuning = tuningFor(sensitivityRef.current);
+        noise.margin = tuning.margin;
+        noise.minGate = tuning.minGate;
+        const detected =
+          level >= noise.gate
+            ? detectPitch(frame, ctx.sampleRate, { silenceRms: 0, threshold: tuning.yinThreshold })
+            : null;
+        noise.update(level, detected !== null);
+        const frequency = tracker.update(detected ? detected.frequency : null);
+        const info = frequency !== null ? describeFrequency(frequency, saRef.current) : null;
+        onSampleRef.current?.({ timeMs: nowMs, midi: info ? info.midi : null });
+        if (info) {
+          dropouts = 0;
+          history.current.push({ time: now, midi: info.midi });
+          setNote((prev) => {
+            if (
+              prev &&
+              prev.nearestMidi === info.nearestMidi &&
+              Math.round(prev.cents) === Math.round(info.cents) &&
+              prev.semitonesAboveSa === info.semitonesAboveSa
+            ) {
+              return prev;
+            }
+            return info;
+          });
+        } else {
+          dropouts++;
+          history.current.push({ time: now, midi: null });
+          if (dropouts >= DROPOUT_FRAMES) {
+            setNote((prev) => (prev === null ? prev : null));
+          }
+        }
+        const cutoff = now - HISTORY_SECONDS;
+        while (history.current.length && history.current[0].time < cutoff) history.current.shift();
+        raf = requestAnimationFrame(tick);
+      };
+      raf = requestAnimationFrame(tick);
+
+      releaseRef.current = () => {
+        cancelAnimationFrame(raf);
+        stream.getTracks().forEach((t) => t.stop());
+        void ctx.close().catch(() => {});
+      };
+      setStatus("running");
+    } catch {
       cancelAnimationFrame(raf);
       stream.getTracks().forEach((t) => t.stop());
-      void context.close();
-    };
-    setStatus("running");
+      if (context) void context.close().catch(() => {});
+      if (run === runRef.current) {
+        activeRef.current = false;
+        setStatus("denied");
+      }
+    }
   }, []);
 
-  useEffect(() => () => stopRef.current(), []);
+  // Release audio without touching React state when the component unmounts.
+  useEffect(
+    () => () => {
+      activeRef.current = false;
+      runRef.current += 1;
+      releaseRef.current?.();
+      releaseRef.current = null;
+    },
+    [],
+  );
 
   return { status, note, history, start, stop };
 }
