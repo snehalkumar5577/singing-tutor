@@ -18,6 +18,18 @@ const PEAK_GAIN = 0.18;
 const DEFAULT_GAP_MS = 40;
 const DEFAULT_NOTE_MS = 600;
 
+function createAudioContext(): AudioContext {
+  if (typeof window === "undefined") throw new Error("AudioContext is not supported");
+  // Older iOS Safari exposes the constructor only under the webkit-prefixed name.
+  const audioWindow = window as Window & {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Ctor = audioWindow.AudioContext ?? audioWindow.webkitAudioContext;
+  if (!Ctor) throw new Error("AudioContext is not supported");
+  return new Ctor();
+}
+
 export class ReferencePlayer {
   private ctx: AudioContext | null = null;
   private active = new Set<ActiveVoice>();
@@ -73,8 +85,9 @@ export class ReferencePlayer {
   }
 
   private ensureContext(): AudioContext {
-    if (!this.ctx) this.ctx = new AudioContext();
-    if (this.ctx.state === "suspended") {
+    if (!this.ctx) this.ctx = createAudioContext();
+    // Called synchronously from the user gesture so iOS Safari unlocks audio.
+    if (this.ctx.state !== "running") {
       void this.ctx.resume().catch(() => {});
     }
     return this.ctx;

@@ -45,6 +45,24 @@ export const MELODIES: readonly Melody[] = [
       [1, 1, 1, 1, 1, 1, 1, 2],
     ),
   },
+  {
+    id: "bilawal-palte",
+    title: "Bilawal palte",
+    bpm: 84,
+    notes: notesFrom(
+      [0, 2, 4, 5, 7, 9, 11, 12, 11, 9, 7, 5, 4, 2, 0],
+      [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2],
+    ),
+  },
+  {
+    id: "bhupali",
+    title: "Bhupali",
+    bpm: 80,
+    notes: notesFrom(
+      [0, 2, 4, 7, 9, 12, 9, 7, 4, 2, 0],
+      [1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2],
+    ),
+  },
 ];
 
 export function melodyDurationMs(melody: Melody): number {
@@ -163,13 +181,13 @@ export class MelodySession {
     const scores = this.centsSums.map((sum, i) =>
       this.sampleCounts[i] > 0 ? centsToScore(sum / this.sampleCounts[i]) : null,
     );
-    const numericScores = scores.filter((score): score is number => score !== null);
+    const anySung = this.sampleCounts.some((count) => count > 0);
     return {
       index: this.index,
       cents: this.cents,
       onPitch: this.onPitch,
       scores,
-      accuracy: meanScore(numericScores),
+      accuracy: anySung ? meanScore(scores.map((score) => score ?? 0)) : null,
       progress: this.progress,
       done: this.done,
     };

@@ -1,3 +1,12 @@
+// Single-threaded scratch buffer for the CMNDF; grown on demand to avoid
+// allocating a Float32Array on every frame.
+let cmndfScratch = new Float32Array(0);
+
+function cmndfBuffer(length: number): Float32Array {
+  if (cmndfScratch.length < length) cmndfScratch = new Float32Array(length);
+  return cmndfScratch;
+}
+
 export interface PitchResult {
   frequency: number;
   /** 0..1, higher means a cleaner periodic signal. */
@@ -39,7 +48,8 @@ export function detectPitch(
   if (Math.sqrt(energy / buffer.length) < silenceRms) return null;
 
   // Difference function, then cumulative mean normalised difference.
-  const cmndf = new Float32Array(tauMax + 1);
+  // Every entry 0..tauMax is overwritten below before being read.
+  const cmndf = cmndfBuffer(tauMax + 1);
   cmndf[0] = 1;
   let runningSum = 0;
   for (let tau = 1; tau <= tauMax; tau++) {

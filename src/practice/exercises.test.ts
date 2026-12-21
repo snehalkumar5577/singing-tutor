@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ALL_SWARAS,
   buildNoteExercise,
   buildScaleExercise,
   ExerciseSession,
@@ -13,6 +14,7 @@ import {
 describe("exercise definitions", () => {
   it("exposes the shuddha swaras and both scales", () => {
     expect(SHUDDHA_SWARAS).toEqual([0, 2, 4, 5, 7, 9, 11]);
+    expect(ALL_SWARAS).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(SCALES.map((scale) => scale.id)).toEqual(["major", "komal"]);
     expect(SCALES[0].intervals).toEqual([0, 2, 4, 5, 7, 9, 11, 12]);
     expect(SCALES[1].intervals).toEqual([0, 2, 3, 5, 7, 8, 10, 12]);

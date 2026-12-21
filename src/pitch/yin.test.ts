@@ -29,6 +29,17 @@ describe("detectPitch", () => {
     expect(Math.abs(1200 * Math.log2(result!.frequency / 196))).toBeLessThan(5);
   });
 
+  it("detects 70 Hz and stays accurate across reused scratch buffers", () => {
+    const check = (frequency: number) => {
+      const result = detectPitch(tone(frequency), SAMPLE_RATE);
+      expect(result).not.toBeNull();
+      expect(Math.abs(1200 * Math.log2(result!.frequency / frequency))).toBeLessThan(5);
+    };
+    check(70);
+    check(440);
+    check(70);
+  });
+
   it("returns null for silence", () => {
     expect(detectPitch(new Float32Array(FRAME), SAMPLE_RATE)).toBeNull();
   });

@@ -5,7 +5,7 @@ import { NoiseFloor, rms } from "../pitch/noiseFloor";
 import { PitchTracker } from "../pitch/tracker";
 import { tuningFor, type Sensitivity } from "../pitch/sensitivity";
 
-export type MicStatus = "idle" | "requesting" | "denied" | "running";
+export type MicStatus = "idle" | "requesting" | "blocked" | "denied" | "running";
 
 export interface HistoryPoint {
   time: number;
@@ -20,8 +20,46 @@ export interface PitchSample {
 
 export const HISTORY_SECONDS = 6;
 const FRAME_SIZE = 4096;
-// Frames without a pitch tolerated before showing "listening…", to avoid flicker.
-const DROPOUT_FRAMES = 6;
+// Pitch analysis runs at ~20 Hz rather than every animation frame.
+const ANALYSIS_INTERVAL_MS = 45;
+// Analysis frames without a pitch tolerated before showing "listening…", to avoid flicker.
+const DROPOUT_FRAMES = 3;
+const CONSTRAINED_AUDIO: MediaTrackConstraints = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: true,
+};
+
+function createAudioContext(): AudioContext {
+  if (typeof window === "undefined") throw new Error("AudioContext is not supported");
+  // Older iOS Safari exposes the constructor only under the webkit-prefixed name.
+  const audioWindow = window as Window & {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Ctor = audioWindow.AudioContext ?? audioWindow.webkitAudioContext;
+  if (!Ctor) throw new Error("AudioContext is not supported");
+  return new Ctor();
+}
+
+function isConstraintRejection(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  if (typeof error !== "object" || error === null || !("name" in error)) return false;
+  const { name } = error;
+  return name === "OverconstrainedError" || name === "NotSupportedError" || name === "TypeError";
+}
+
+async function requestMicStream(
+  mediaDevices: MediaDevices,
+  isActive: () => boolean,
+): Promise<MediaStream> {
+  try {
+    return await mediaDevices.getUserMedia({ audio: CONSTRAINED_AUDIO });
+  } catch (error) {
+    if (!isConstraintRejection(error) || !isActive()) throw error;
+    return mediaDevices.getUserMedia({ audio: true });
+  }
+}
 
 /**
  * Reads the microphone and reports the detected note each animation frame.
@@ -46,14 +84,20 @@ export function useMicPitch(
   // Generation token: bumping it invalidates any in-flight start().
   const runRef = useRef(0);
   const releaseRef = useRef<(() => void) | null>(null);
+  const resumeRef = useRef<(() => Promise<void>) | null>(null);
 
   const stop = useCallback(() => {
     activeRef.current = false;
     runRef.current += 1;
+    resumeRef.current = null;
     releaseRef.current?.();
     releaseRef.current = null;
     setNote((prev) => (prev === null ? prev : null));
     setStatus("idle");
+  }, []);
+
+  const resume = useCallback(async () => {
+    await resumeRef.current?.();
   }, []);
 
   const start = useCallback(async () => {
@@ -64,15 +108,42 @@ export function useMicPitch(
     if (activeRef.current) return;
     activeRef.current = true;
     const run = ++runRef.current;
+    const isCurrent = () => run === runRef.current && activeRef.current;
     setStatus("requesting");
 
-    let stream: MediaStream;
+    // Create and resume the context synchronously inside the tap handler so
+    // iOS Safari counts it as user-initiated before the async mic prompt.
+    let ctx: AudioContext;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
-      });
+      ctx = createAudioContext();
+      void ctx.resume().catch(() => {});
     } catch {
+      activeRef.current = false;
+      setStatus("denied");
+      return;
+    }
+
+    let stream: MediaStream | null = null;
+    let raf = 0;
+    let released = false;
+    let attached = false;
+    const cleanup = () => {
+      if (released) return;
+      released = true;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      stream?.getTracks().forEach((t) => t.stop());
+      void ctx.close().catch(() => {});
+      resumeRef.current = null;
+    };
+    releaseRef.current = cleanup;
+
+    try {
+      stream = await requestMicStream(navigator.mediaDevices, isCurrent);
+    } catch {
+      cleanup();
       if (run === runRef.current) {
+        releaseRef.current = null;
         activeRef.current = false;
         setStatus("denied");
       }
@@ -80,24 +151,16 @@ export function useMicPitch(
     }
 
     // stop() or unmount happened while the permission prompt was open.
-    if (run !== runRef.current || !activeRef.current) {
-      stream.getTracks().forEach((t) => t.stop());
+    if (!stream || !isCurrent()) {
+      stream?.getTracks().forEach((t) => t.stop());
+      void ctx.close().catch(() => {});
       return;
     }
+    const micStream = stream;
 
-    let context: AudioContext | null = null;
-    let raf = 0;
-    try {
-      const ctx = new AudioContext();
-      context = ctx;
-      // iOS Safari can start the context suspended even after a tap.
-      await ctx.resume().catch(() => {});
-      if (run !== runRef.current || !activeRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
-        void ctx.close().catch(() => {});
-        return;
-      }
-
+    const attachGraph = () => {
+      if (attached || released || !isCurrent()) return;
+      attached = true;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = FRAME_SIZE;
       // Band-pass to the singing range: removes rumble/hum below and hiss above.
@@ -107,21 +170,37 @@ export function useMicPitch(
       const lowpass = ctx.createBiquadFilter();
       lowpass.type = "lowpass";
       lowpass.frequency.value = 2000;
-      ctx.createMediaStreamSource(stream).connect(highpass).connect(lowpass).connect(analyser);
+      ctx.createMediaStreamSource(micStream).connect(highpass).connect(lowpass).connect(analyser);
       const noise = new NoiseFloor();
       const tracker = new PitchTracker();
       const frame = new Float32Array(FRAME_SIZE);
       history.current = [];
 
+      const initialSensitivity = sensitivityRef.current;
+      let cachedLevel = initialSensitivity.level;
+      let cachedTolerance = initialSensitivity.tolerance;
+      let tuning = tuningFor(initialSensitivity);
+      noise.margin = tuning.margin;
+      noise.minGate = tuning.minGate;
+
       let dropouts = DROPOUT_FRAMES;
+      let lastAnalysisMs = Number.NEGATIVE_INFINITY;
       const tick = () => {
-        analyser.getFloatTimeDomainData(frame);
+        raf = requestAnimationFrame(tick);
         const nowMs = performance.now();
+        if (nowMs - lastAnalysisMs < ANALYSIS_INTERVAL_MS) return;
+        lastAnalysisMs = nowMs;
+        analyser.getFloatTimeDomainData(frame);
         const now = nowMs / 1000;
         const level = rms(frame);
-        const tuning = tuningFor(sensitivityRef.current);
-        noise.margin = tuning.margin;
-        noise.minGate = tuning.minGate;
+        const sensitivity = sensitivityRef.current;
+        if (sensitivity.level !== cachedLevel || sensitivity.tolerance !== cachedTolerance) {
+          cachedLevel = sensitivity.level;
+          cachedTolerance = sensitivity.tolerance;
+          tuning = tuningFor(sensitivity);
+          noise.margin = tuning.margin;
+          noise.minGate = tuning.minGate;
+        }
         const detected =
           level >= noise.gate
             ? detectPitch(frame, ctx.sampleRate, { silenceRms: 0, threshold: tuning.yinThreshold })
@@ -153,21 +232,40 @@ export function useMicPitch(
         }
         const cutoff = now - HISTORY_SECONDS;
         while (history.current.length && history.current[0].time < cutoff) history.current.shift();
-        raf = requestAnimationFrame(tick);
       };
       raf = requestAnimationFrame(tick);
-
-      releaseRef.current = () => {
-        cancelAnimationFrame(raf);
-        stream.getTracks().forEach((t) => t.stop());
-        void ctx.close().catch(() => {});
-      };
       setStatus("running");
+    };
+
+    const begin = async () => {
+      if (!isCurrent()) return;
+      await ctx.resume().catch(() => {});
+      if (!isCurrent()) return;
+      if (ctx.state !== "running") {
+        resumeRef.current = begin;
+        setStatus("blocked");
+        return;
+      }
+      resumeRef.current = null;
+      attachGraph();
+    };
+
+    try {
+      // Re-check after the mic prompt resolves: the context may still be
+      // suspended if iOS interrupted it, so keep stream/context alive and
+      // wait for an explicit resume() from a fresh tap.
+      await ctx.resume().catch(() => {});
+      if (!isCurrent()) return;
+      if (ctx.state === "running") {
+        attachGraph();
+      } else {
+        resumeRef.current = begin;
+        setStatus("blocked");
+      }
     } catch {
-      cancelAnimationFrame(raf);
-      stream.getTracks().forEach((t) => t.stop());
-      if (context) void context.close().catch(() => {});
+      cleanup();
       if (run === runRef.current) {
+        releaseRef.current = null;
         activeRef.current = false;
         setStatus("denied");
       }
@@ -179,11 +277,12 @@ export function useMicPitch(
     () => () => {
       activeRef.current = false;
       runRef.current += 1;
+      resumeRef.current = null;
       releaseRef.current?.();
       releaseRef.current = null;
     },
     [],
   );
 
-  return { status, note, history, start, stop };
+  return { status, note, history, start, stop, resume };
 }
