@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PitchSample } from "../audio/useMicPitch";
 import { ReferencePlayer } from "../audio/referenceTone";
 import {
@@ -17,7 +17,17 @@ import {
   type ExerciseSnapshot,
   type TargetNote,
 } from "../practice/exercises";
-import { ON_PITCH_CENTS } from "../practice/scoring";
+import {
+  loadHistory,
+  recordAttempt,
+  saveHistory,
+  summarizeAttempts,
+} from "../practice/history";
+import {
+  ON_PITCH_CENTS,
+  describeOverallDeviation,
+  formatSignedCents,
+} from "../practice/scoring";
 import { CentsMeter } from "./CentsMeter";
 
 type ExerciseKind = "note" | "scale";
@@ -40,6 +50,9 @@ function exerciseChanged(prev: ExerciseSnapshot, next: ExerciseSnapshot): boolea
   if (prev.scores.length !== next.scores.length) return true;
   if (prev.onPitch !== next.onPitch) return true;
   if (Math.round(prev.holdProgress * 100) !== Math.round(next.holdProgress * 100)) return true;
+  for (let i = 0; i < next.scores.length; i++) {
+    if (prev.deviations[i] !== next.deviations[i]) return true;
+  }
   if (prev.cents === null || next.cents === null) return prev.cents !== next.cents;
   return Math.round(prev.cents) !== Math.round(next.cents);
 }
@@ -62,18 +75,36 @@ function targetAnnouncement(target: TargetNote): string {
   return `Target ${sargamName(target.semitone)}${sargamOctaveMark(target.semitone)}, ${westernName(target.midi)}${octave}`;
 }
 
-export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }: Props) {
+function formatHistoryLine(summary: {
+  count: number;
+  best: number | null;
+  average: number | null;
+}): string {
+  if (summary.count === 0 || summary.best === null) return "";
+  if (summary.count === 1) return `Best ${summary.best}% · 1 session`;
+  const average = summary.average ?? summary.best;
+  return `Best ${summary.best}% · ${summary.count} sessions · avg ${average}%`;
+}
+
+export const ExercisePanel = memo(function ExercisePanel({
+  saMidi,
+  running,
+  subscribeSample,
+  onTargetMidi,
+}: Props) {
   const [kind, setKind] = useState<ExerciseKind>("note");
   const [swara, setSwara] = useState<number>(ALL_SWARAS[0] ?? 0);
   const [scaleId, setScaleId] = useState<string>(SCALES[0]?.id ?? "");
   const [playing, setPlaying] = useState(false);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [historyLine, setHistoryLine] = useState("");
 
   const scale = useMemo(() => SCALES.find((s) => s.id === scaleId) ?? SCALES[0]!, [scaleId]);
   const targets = useMemo(
     () => (kind === "note" ? buildNoteExercise(saMidi, swara) : buildScaleExercise(saMidi, scale)),
     [kind, saMidi, swara, scale],
   );
+  const historyKey = `exercise:${kind}:${kind === "note" ? swara : scaleId}:${saMidi}`;
 
   const [snapshot, setSnapshot] = useState<ExerciseSnapshot>(
     () => new ExerciseSession(targets, { onPitchCents: ON_PITCH_CENTS }).snapshot,
@@ -85,6 +116,9 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
   const playerRef = useRef<ReferencePlayer | null>(null);
   const playingRef = useRef(false);
   const timersRef = useRef<number[]>([]);
+  const runRef = useRef(0);
+  const savedRunRef = useRef(false);
+  const [snapshotRun, setSnapshotRun] = useState(0);
   const scaleScrollRef = useRef<HTMLDivElement>(null);
   const scaleNoteRefs = useRef<(HTMLDivElement | null)[]>([]);
 
@@ -116,10 +150,14 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
   // Create a fresh session whenever the exercise changes or the mic stops/starts.
   useEffect(() => {
     stopPlayback();
+    const run = ++runRef.current;
+    savedRunRef.current = false;
+    setHistoryLine("");
     const session = new ExerciseSession(targets, { onPitchCents: ON_PITCH_CENTS });
     sessionRef.current = session;
     const initial = session.snapshot;
     lastReportedRef.current = initial;
+    setSnapshotRun(run);
     setSnapshot(initial);
     return () => {
       if (sessionRef.current === session) {
@@ -128,6 +166,24 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
       }
     };
   }, [targets, running, stopPlayback]);
+
+  // Record one attempt per completed run and show the stored practice history.
+  useEffect(() => {
+    if (snapshot.status !== "complete" || snapshotRun !== runRef.current) return;
+    const history = loadHistory();
+    let nextHistory = history;
+    if (!savedRunRef.current && snapshot.accuracy !== null) {
+      savedRunRef.current = true;
+      nextHistory = recordAttempt(history, historyKey, {
+        at: Date.now(),
+        accuracy: snapshot.accuracy,
+        sungNotes: snapshot.scores.length,
+        totalNotes: targets.length,
+      });
+      saveHistory(nextHistory);
+    }
+    setHistoryLine(formatHistoryLine(summarizeAttempts(nextHistory[historyKey])));
+  }, [snapshot, snapshotRun, historyKey, targets]);
 
   // Feed mic samples straight into the session; only meaningful changes reach React.
   useEffect(
@@ -256,9 +312,13 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
     if (scaleScrollRef.current) scaleScrollRef.current.scrollLeft = 0;
     const session = sessionRef.current;
     if (!session) return;
+    const run = ++runRef.current;
+    savedRunRef.current = false;
+    setHistoryLine("");
     session.reset();
     const next = session.snapshot;
     lastReportedRef.current = next;
+    setSnapshotRun(run);
     setSnapshot(next);
   };
 
@@ -305,6 +365,8 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
 
   const targetLive = currentTarget ? targetAnnouncement(currentTarget) : "";
   const holdPct = Math.round(Math.max(0, Math.min(1, snapshot.holdProgress)) * 100);
+  const overallDeviation =
+    snapshot.status === "complete" ? describeOverallDeviation(snapshot.deviations) : "";
 
   return (
     <section className="panel exercise" aria-label="Exercise">
@@ -440,10 +502,15 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
           <p className="result-value">
             {snapshot.accuracy === null ? "–" : `${Math.round(snapshot.accuracy)}%`}
           </p>
+          {overallDeviation && (
+            <p className="result-summary">Overall {overallDeviation}</p>
+          )}
+          {historyLine && <p className="history-line">{historyLine}</p>}
           <div className="score-chips">
             {snapshot.scores.map((score, i) => {
               const target = targets[i];
               const label = target ? sargamDevanagari(target.semitone) : null;
+              const deviation = snapshot.deviations[i] ?? null;
               return (
                 <span key={i} className={`score-chip ${scoreTone(score)}`}>
                   <span className="score-chip-note">
@@ -460,6 +527,9 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
                     )}
                   </span>
                   <span className="score-chip-value">{score}</span>
+                  {deviation !== null && (
+                    <span className="score-chip-cents">{formatSignedCents(deviation)}</span>
+                  )}
                 </span>
               );
             })}
@@ -526,4 +596,4 @@ export function ExercisePanel({ saMidi, running, subscribeSample, onTargetMidi }
       </div>
     </section>
   );
-}
+});

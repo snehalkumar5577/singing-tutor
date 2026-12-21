@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PitchSample } from "../audio/useMicPitch";
 import { ReferencePlayer } from "../audio/referenceTone";
 import {
@@ -15,7 +15,17 @@ import {
   type Melody,
   type MelodySnapshot,
 } from "../practice/melody";
-import { ON_PITCH_CENTS } from "../practice/scoring";
+import {
+  loadHistory,
+  recordAttempt,
+  saveHistory,
+  summarizeAttempts,
+} from "../practice/history";
+import {
+  ON_PITCH_CENTS,
+  describeOverallDeviation,
+  formatSignedCents,
+} from "../practice/scoring";
 import type { TargetNote } from "../practice/exercises";
 import { CentsMeter } from "./CentsMeter";
 
@@ -47,6 +57,7 @@ function melodyChanged(prev: MelodySnapshot, next: MelodySnapshot): boolean {
   const completed = next.done ? next.scores.length : Math.max(0, next.index);
   for (let i = 0; i < completed; i++) {
     if (prev.scores[i] !== next.scores[i]) return true;
+    if (prev.deviations[i] !== next.deviations[i]) return true;
   }
   return false;
 }
@@ -69,13 +80,30 @@ function targetAnnouncement(target: TargetNote): string {
   return `Target ${sargamName(target.semitone)}${sargamOctaveMark(target.semitone)}, ${westernName(target.midi)}${octave}`;
 }
 
-export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: Props) {
+function formatHistoryLine(summary: {
+  count: number;
+  best: number | null;
+  average: number | null;
+}): string {
+  if (summary.count === 0 || summary.best === null) return "";
+  if (summary.count === 1) return `Best ${summary.best}% · 1 session`;
+  const average = summary.average ?? summary.best;
+  return `Best ${summary.best}% · ${summary.count} sessions · avg ${average}%`;
+}
+
+export const MelodyPanel = memo(function MelodyPanel({
+  saMidi,
+  running,
+  subscribeSample,
+  onTargetMidi,
+}: Props) {
   const [melodyId, setMelodyId] = useState<string>(MELODIES[0]?.id ?? "");
   const melody = useMemo<Melody>(
     () => MELODIES.find((m) => m.id === melodyId) ?? MELODIES[0]!,
     [melodyId],
   );
   const targets = useMemo(() => buildMelodyTargets(melody, saMidi), [melody, saMidi]);
+  const historyKey = `melody:${melody.id}:${saMidi}`;
 
   const [snapshot, setSnapshot] = useState<MelodySnapshot>(
     () => new MelodySession(melody, saMidi, { onPitchCents: ON_PITCH_CENTS }).snapshot,
@@ -84,6 +112,7 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
   const [playing, setPlaying] = useState(false);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [countIn, setCountIn] = useState<number | null>(null);
+  const [historyLine, setHistoryLine] = useState("");
   const startedRef = useRef(false);
   const sessionRef = useRef<MelodySession | null>(null);
   const lastReportedRef = useRef<MelodySnapshot | null>(null);
@@ -93,6 +122,9 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
   const playingRef = useRef(false);
   const timersRef = useRef<number[]>([]);
   const leadInEndRef = useRef(0);
+  const runRef = useRef(0);
+  const savedRunRef = useRef(false);
+  const [snapshotRun, setSnapshotRun] = useState(0);
   const melodyScrollRef = useRef<HTMLDivElement>(null);
   const noteRefs = useRef<(HTMLDivElement | null)[]>([]);
 
@@ -126,12 +158,16 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
     stopPlayback();
     leadInEndRef.current = 0;
     setCountIn(null);
+    const run = ++runRef.current;
+    savedRunRef.current = false;
+    setHistoryLine("");
     const session = new MelodySession(melody, saMidi, { onPitchCents: ON_PITCH_CENTS });
     sessionRef.current = session;
     startedRef.current = false;
     setStarted(false);
     const initial = session.snapshot;
     lastReportedRef.current = initial;
+    setSnapshotRun(run);
     setSnapshot(initial);
     return () => {
       if (sessionRef.current === session) {
@@ -140,6 +176,25 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
       }
     };
   }, [melody, saMidi, running, stopPlayback]);
+
+  // Record one attempt per completed run and show the stored practice history.
+  useEffect(() => {
+    if (!snapshot.done || snapshotRun !== runRef.current) return;
+    const history = loadHistory();
+    let nextHistory = history;
+    if (!savedRunRef.current && snapshot.accuracy !== null) {
+      savedRunRef.current = true;
+      const sungNotes = snapshot.scores.filter((score) => score !== null).length;
+      nextHistory = recordAttempt(history, historyKey, {
+        at: Date.now(),
+        accuracy: snapshot.accuracy,
+        sungNotes,
+        totalNotes: melody.notes.length,
+      });
+      saveHistory(nextHistory);
+    }
+    setHistoryLine(formatHistoryLine(summarizeAttempts(nextHistory[historyKey])));
+  }, [snapshot, snapshotRun, historyKey, melody]);
 
   // Feed samples only while the mic is running, the singer has started, and no
   // reference preview is sounding.
@@ -273,6 +328,12 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
     stopPlayback();
     const session = sessionRef.current;
     if (!session) return;
+    const run = ++runRef.current;
+    savedRunRef.current = false;
+    setHistoryLine("");
+    if (!playerRef.current) playerRef.current = new ReferencePlayer();
+    const player = playerRef.current;
+    player.playTick(false);
     session.reset();
     const startAt = performance.now() + LEAD_IN_MS;
     leadInEndRef.current = startAt;
@@ -283,13 +344,19 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
     if (melodyScrollRef.current) melodyScrollRef.current.scrollLeft = 0;
     const initial = session.snapshot;
     lastReportedRef.current = initial;
+    setSnapshotRun(run);
     setSnapshot(initial);
+    scheduleTimer(() => player.playTick(false), LEAD_IN_MS / 3);
+    scheduleTimer(() => player.playTick(true), (LEAD_IN_MS * 2) / 3);
   };
 
   const restart = () => {
     stopPlayback();
     const session = sessionRef.current;
     if (!session) return;
+    const run = ++runRef.current;
+    savedRunRef.current = false;
+    setHistoryLine("");
     session.reset();
     startedRef.current = false;
     setStarted(false);
@@ -298,6 +365,7 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
     if (melodyScrollRef.current) melodyScrollRef.current.scrollLeft = 0;
     const initial = session.snapshot;
     lastReportedRef.current = initial;
+    setSnapshotRun(run);
     setSnapshot(initial);
   };
 
@@ -359,6 +427,7 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
   const completedCount = snapshot.done ? melody.notes.length : Math.max(0, snapshot.index);
   const sungCount = snapshot.scores.filter((score) => score !== null).length;
   const progressPct = Math.round(Math.max(0, Math.min(1, snapshot.progress)) * 100);
+  const overallDeviation = snapshot.done ? describeOverallDeviation(snapshot.deviations) : "";
 
   return (
     <section className="panel melody" aria-label="Melody practice">
@@ -487,13 +556,20 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
           <p className="result-value">
             {snapshot.accuracy === null ? "–" : `${Math.round(snapshot.accuracy)}%`}
           </p>
+          {overallDeviation ? (
+            <p className="result-summary">Overall {overallDeviation}</p>
+          ) : (
+            <p className="result-summary">No voice detected</p>
+          )}
           <p className="result-meta">
             {sungCount} of {melody.notes.length} notes sung
           </p>
+          {historyLine && <p className="history-line">{historyLine}</p>}
           <div className="score-chips">
             {snapshot.scores.map((score, i) => {
               const note = melody.notes[i];
               const label = note ? sargamDevanagari(note.semitone) : null;
+              const deviation = snapshot.deviations[i] ?? null;
               return (
                 <span key={i} className={`score-chip ${scoreTone(score)}`}>
                   <span className="score-chip-note">
@@ -510,6 +586,9 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
                     )}
                   </span>
                   <span className="score-chip-value">{score === null ? "–" : score}</span>
+                  {deviation !== null && (
+                    <span className="score-chip-cents">{formatSignedCents(deviation)}</span>
+                  )}
                 </span>
               );
             })}
@@ -539,4 +618,4 @@ export function MelodyPanel({ saMidi, running, subscribeSample, onTargetMidi }: 
       </div>
     </section>
   );
-}
+});

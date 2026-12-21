@@ -59,6 +59,7 @@ describe("ExerciseSession", () => {
     expect(snapshot.onPitch).toBe(false);
     expect(snapshot.holdProgress).toBe(0);
     expect(snapshot.scores).toEqual([]);
+    expect(snapshot.deviations).toEqual([]);
     expect(snapshot.accuracy).toBeNull();
   });
 
@@ -84,6 +85,7 @@ describe("ExerciseSession", () => {
     expect(done.onPitch).toBe(false);
     expect(done.holdProgress).toBe(0);
     expect(done.scores).toEqual([100]);
+    expect(done.deviations).toEqual([0]);
     expect(done.accuracy).toBe(100);
   });
 
@@ -94,6 +96,8 @@ describe("ExerciseSession", () => {
     const done = session.update(59.9, 100);
     expect(done.scores).toEqual([80]);
     expect(done.accuracy).toBe(80);
+    // Signed deviations cancel out even though the absolute mean is 10 cents.
+    expect(done.deviations).toEqual([0]);
   });
 
   it("reports raw cents and resets the hold on an out-of-tune note", () => {
@@ -156,6 +160,7 @@ describe("ExerciseSession", () => {
     expect(afterFirst.onPitch).toBe(false);
     expect(afterFirst.holdProgress).toBe(0);
     expect(afterFirst.scores).toEqual([100]);
+    expect(afterFirst.deviations).toEqual([0, null]);
     expect(afterFirst.accuracy).toBe(100);
 
     // Second target is D4 (62); 10 cents sharp scores 80.
@@ -164,6 +169,8 @@ describe("ExerciseSession", () => {
     expect(afterSecond.status).toBe("complete");
     expect(afterSecond.currentIndex).toBe(2);
     expect(afterSecond.scores).toEqual([100, 80]);
+    expect(afterSecond.deviations[0]).toBe(0);
+    expect(afterSecond.deviations[1]).toBeCloseTo(10, 6);
     expect(afterSecond.accuracy).toBe(90);
   });
 
@@ -177,12 +184,15 @@ describe("ExerciseSession", () => {
     const snap = session.snapshot;
     expect(snap.targets[0].midi).toBe(60);
     expect(snap.scores).toEqual([100]);
+    expect(snap.deviations).toEqual([0]);
 
     (snap.targets[0] as TargetNote).midi = 99;
     snap.scores.push(0);
+    snap.deviations.push(99);
     const again = session.snapshot;
     expect(again.targets[0].midi).toBe(60);
     expect(again.scores).toEqual([100]);
+    expect(again.deviations).toEqual([0]);
   });
 
   it("resets back to the first target", () => {
@@ -198,6 +208,7 @@ describe("ExerciseSession", () => {
     expect(reset.currentIndex).toBe(0);
     expect(reset.status).toBe("active");
     expect(reset.scores).toEqual([]);
+    expect(reset.deviations).toEqual([null, null]);
     expect(reset.accuracy).toBeNull();
     expect(reset.cents).toBeNull();
     expect(reset.onPitch).toBe(false);
@@ -207,5 +218,33 @@ describe("ExerciseSession", () => {
     expect(session.snapshot.holdProgress).toBe(0);
     session.update(60, 100);
     expect(session.snapshot.currentIndex).toBe(1);
+  });
+
+  it("records signed deviations as sharp or flat and resets them", () => {
+    const session = new ExerciseSession([C4, D4], { holdMs: 100, onPitchCents: 25 });
+
+    // C4 held 20 cents sharp.
+    session.update(60.2, 0);
+    const first = session.update(60.2, 100);
+    expect(first.scores).toEqual([60]);
+    expect(first.deviations[1]).toBeNull();
+    expect(first.deviations[0]).toBeCloseTo(20, 6);
+
+    // D4 held 20 cents flat.
+    session.update(61.8, 200);
+    const second = session.update(61.8, 300);
+    expect(second.status).toBe("complete");
+    expect(second.deviations[0]).toBeCloseTo(20, 6);
+    expect(second.deviations[1]).toBeCloseTo(-20, 6);
+    expect(second.deviations[0]).toBeGreaterThan(0);
+    expect(second.deviations[1]).toBeLessThan(0);
+
+    session.reset();
+    expect(session.snapshot.deviations).toEqual([null, null]);
+
+    session.update(60.2, 400);
+    const afterReset = session.update(60.2, 500);
+    expect(afterReset.deviations[1]).toBeNull();
+    expect(afterReset.deviations[0]).toBeCloseTo(20, 6);
   });
 });

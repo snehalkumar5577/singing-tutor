@@ -78,6 +78,7 @@ export interface MelodySnapshot {
   cents: number | null;
   onPitch: boolean;
   scores: (number | null)[];
+  deviations: (number | null)[];
   accuracy: number | null;
   progress: number;
   done: boolean;
@@ -95,6 +96,7 @@ export class MelodySession {
   private started = false;
   private startTime = 0;
   private centsSums: number[] = [];
+  private signedCentsSums: number[] = [];
   private sampleCounts: number[] = [];
   private index = -1;
   private cents: number | null = null;
@@ -171,6 +173,7 @@ export class MelodySession {
       this.cents = cents;
       this.onPitch = Math.abs(cents) <= this.onPitchCents;
       this.centsSums[active] += Math.abs(cents);
+      this.signedCentsSums[active] += cents;
       this.sampleCounts[active] += 1;
     }
 
@@ -181,12 +184,16 @@ export class MelodySession {
     const scores = this.centsSums.map((sum, i) =>
       this.sampleCounts[i] > 0 ? centsToScore(sum / this.sampleCounts[i]) : null,
     );
+    const deviations = this.signedCentsSums.map((sum, i) =>
+      this.sampleCounts[i] > 0 ? sum / this.sampleCounts[i] : null,
+    );
     const anySung = this.sampleCounts.some((count) => count > 0);
     return {
       index: this.index,
       cents: this.cents,
       onPitch: this.onPitch,
       scores,
+      deviations,
       accuracy: anySung ? meanScore(scores.map((score) => score ?? 0)) : null,
       progress: this.progress,
       done: this.done,
@@ -206,6 +213,7 @@ export class MelodySession {
 
   private clearSamples(): void {
     this.centsSums = this.targets.map(() => 0);
+    this.signedCentsSums = this.targets.map(() => 0);
     this.sampleCounts = this.targets.map(() => 0);
   }
 }
