@@ -17,6 +17,7 @@ const RELEASE_SECONDS = 0.08;
 const PEAK_GAIN = 0.18;
 const DEFAULT_GAP_MS = 40;
 const DEFAULT_NOTE_MS = 600;
+const TICK_MS = 90;
 
 function createAudioContext(): AudioContext {
   if (typeof window === "undefined") throw new Error("AudioContext is not supported");
@@ -38,6 +39,11 @@ export class ReferencePlayer {
     this.stop();
     const ctx = this.ensureContext();
     this.scheduleVoice(ctx, midi, ctx.currentTime, durationMs);
+  }
+
+  playTick(accent = false): void {
+    const ctx = this.ensureContext();
+    this.scheduleVoice(ctx, accent ? 81 : 76, ctx.currentTime, TICK_MS);
   }
 
   playSequence(notes: readonly ToneNote[], options: { gapMs?: number } = {}): number {

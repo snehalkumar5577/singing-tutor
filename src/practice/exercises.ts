@@ -48,6 +48,7 @@ export interface ExerciseSnapshot {
   onPitch: boolean;
   holdProgress: number;
   scores: number[];
+  deviations: (number | null)[];
   accuracy: number | null;
   status: ExerciseStatus;
 }
@@ -71,8 +72,10 @@ export class ExerciseSession {
   private holdProgress = 0;
   private holdStart: number | null = null;
   private holdCentsSum = 0;
+  private holdSignedCentsSum = 0;
   private holdSampleCount = 0;
   private scores: number[] = [];
+  private deviations: (number | null)[];
   private status: ExerciseStatus;
 
   constructor(targets: readonly TargetNote[], options: ExerciseOptions = {}) {
@@ -80,6 +83,7 @@ export class ExerciseSession {
     this.holdMs = options.holdMs ?? 400;
     this.onPitchCents = options.onPitchCents ?? ON_PITCH_CENTS;
     this.status = this.targets.length === 0 ? "complete" : "active";
+    this.deviations = this.targets.map(() => null);
   }
 
   update(midi: number | null, timeMs: number): ExerciseSnapshot {
@@ -114,9 +118,11 @@ export class ExerciseSession {
     if (this.holdStart === null || timeMs < this.holdStart) {
       this.holdStart = timeMs;
       this.holdCentsSum = 0;
+      this.holdSignedCentsSum = 0;
       this.holdSampleCount = 0;
     }
     this.holdCentsSum += Math.abs(cents);
+    this.holdSignedCentsSum += cents;
     this.holdSampleCount += 1;
     const heldMs = timeMs - this.holdStart;
     this.holdProgress = this.holdMs > 0 ? Math.min(1, heldMs / this.holdMs) : 1;
@@ -124,6 +130,7 @@ export class ExerciseSession {
     if (heldMs >= this.holdMs) {
       const meanAbsCents = this.holdCentsSum / this.holdSampleCount;
       this.scores.push(centsToScore(meanAbsCents));
+      this.deviations[this.currentIndex] = this.holdSignedCentsSum / this.holdSampleCount;
       this.currentIndex += 1;
       this.clearHold();
       if (this.currentIndex >= this.targets.length) {
@@ -146,6 +153,7 @@ export class ExerciseSession {
       onPitch: this.onPitch,
       holdProgress: this.holdProgress,
       scores: [...this.scores],
+      deviations: [...this.deviations],
       accuracy: meanScore(this.scores),
       status: this.status,
     };
@@ -154,6 +162,7 @@ export class ExerciseSession {
   reset(): void {
     this.currentIndex = 0;
     this.scores = [];
+    this.deviations = this.targets.map(() => null);
     this.status = this.targets.length === 0 ? "complete" : "active";
     this.clearHold();
     this.cents = null;
@@ -164,6 +173,7 @@ export class ExerciseSession {
   private clearHold(): void {
     this.holdStart = null;
     this.holdCentsSum = 0;
+    this.holdSignedCentsSum = 0;
     this.holdSampleCount = 0;
   }
 }

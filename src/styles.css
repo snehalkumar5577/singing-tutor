@@ -243,10 +243,13 @@ input[type="range"] { width: 100%; accent-color: var(--brass); height: 44px; mar
 .result { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 6px 0 0; }
 .result-label { margin: 0; color: var(--muted); font-size: 0.88rem; }
 .result-meta { margin: 0; color: var(--muted); font-size: 0.88rem; max-width: 38ch; }
+.result-summary { margin: 0; color: var(--text); font-size: 0.92rem; max-width: 38ch; }
+.history-line { margin: 0; color: var(--muted); font-size: 0.84rem; max-width: 38ch; }
 .result-value { margin: 0; font-family: var(--serif); font-size: 2.4rem; line-height: 1; color: var(--brass); }
 .score-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
 .score-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-deep); font-size: 0.82rem; }
 .score-chip-note { color: var(--muted); }
+.score-chip-cents { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 0.9em; }
 .score-chip-value { font-weight: 600; font-variant-numeric: tabular-nums; }
 .score-chip.good { border-color: rgb(var(--good-rgb) / 0.5); color: var(--good); }
 .score-chip.mid { border-color: rgb(var(--brass-rgb) / 0.5); color: var(--brass); }

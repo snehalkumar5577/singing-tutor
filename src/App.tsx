@@ -492,8 +492,9 @@ export function App() {
             <details ref={tuningRef}>
               <summary>Mic tuning</summary>
               <div className="sliders">
-                <p className="hint">
-                  Use headphones when playing reference tones so the mic hears only your voice.
+                <p className="help">
+                  Headphones help the mic hear only you, so reference tones and count-in ticks
+                  aren't picked up.
                 </p>
                 <label>
                   <span className="slider-title">

@@ -60,6 +60,7 @@ describe("MelodySession", () => {
       cents: null,
       onPitch: false,
       scores: [null, null],
+      deviations: [null, null],
       accuracy: null,
       progress: 0,
       done: false,
@@ -74,6 +75,7 @@ describe("MelodySession", () => {
     expect(snap.cents).toBeNull();
     expect(snap.onPitch).toBe(false);
     expect(snap.scores).toEqual([null, null]);
+    expect(snap.deviations).toEqual([null, null]);
     expect(snap.accuracy).toBeNull();
     expect(snap.progress).toBe(0);
     expect(snap.done).toBe(false);
@@ -114,10 +116,14 @@ describe("MelodySession", () => {
     // Note 1 (Re): 0 cents and +25 cents => mean abs 12.5 => 75.
     const s1 = session.update(62, 600);
     expect(s1.scores).toEqual([80, 100]);
+    expect(s1.deviations[0]).toBeCloseTo(10, 6);
+    expect(s1.deviations[1]).toBe(0);
     expect(s1.accuracy).toBe(90);
 
     const s2 = session.update(62.25, 700);
     expect(s2.scores).toEqual([80, 75]);
+    expect(s2.deviations[0]).toBeCloseTo(10, 6);
+    expect(s2.deviations[1]).toBeCloseTo(12.5, 6);
     expect(s2.accuracy).toBe(77.5);
   });
 
@@ -130,11 +136,13 @@ describe("MelodySession", () => {
     expect(silent.cents).toBeNull();
     expect(silent.onPitch).toBe(false);
     expect(silent.scores).toEqual([null, null]);
+    expect(silent.deviations).toEqual([null, null]);
     expect(silent.accuracy).toBeNull();
 
     const sung = session.update(60.25, 200);
     // Only the sung sample counts: 25 cents => 50. The unsung note counts as 0.
     expect(sung.scores).toEqual([50, null]);
+    expect(sung.deviations).toEqual([25, null]);
     expect(sung.accuracy).toBe(25);
 
     const silentSecond = session.update(null, 600);
@@ -142,6 +150,7 @@ describe("MelodySession", () => {
     expect(silentSecond.cents).toBeNull();
     expect(silentSecond.onPitch).toBe(false);
     expect(silentSecond.scores).toEqual([50, null]);
+    expect(silentSecond.deviations).toEqual([25, null]);
     expect(silentSecond.accuracy).toBe(25);
   });
 
@@ -185,6 +194,7 @@ describe("MelodySession", () => {
     expect(done.onPitch).toBe(false);
     expect(done.progress).toBe(1);
     expect(done.scores).toEqual([100, 100]);
+    expect(done.deviations).toEqual([0, 0]);
     expect(done.accuracy).toBe(100);
 
     const beyond = session.update(60, 3000);
@@ -210,6 +220,7 @@ describe("MelodySession", () => {
       cents: null,
       onPitch: false,
       scores: [null, null],
+      deviations: [null, null],
       accuracy: null,
       progress: 0,
       done: false,
@@ -224,6 +235,36 @@ describe("MelodySession", () => {
     const snap = session.snapshot;
     snap.scores[0] = 0;
     snap.scores.push(0);
+    snap.deviations[0] = 99;
+    snap.deviations.push(99);
     expect(session.snapshot.scores).toEqual([100, null]);
+    expect(session.snapshot.deviations).toEqual([0, null]);
+  });
+
+  it("reports signed deviations as sharp or flat and clears them on reset", () => {
+    const session = new MelodySession(SIMPLE, 60);
+    session.start(0);
+
+    // Note 0 (Sa) sung 20 cents sharp; note 1 (Re) left unsung.
+    const sharp = session.update(60.2, 100);
+    expect(sharp.deviations[1]).toBeNull();
+    expect(sharp.deviations[0]).toBeCloseTo(20, 6);
+    expect(sharp.deviations[0]).toBeGreaterThan(0);
+
+    const after = session.update(null, 600);
+    expect(after.index).toBe(1);
+    expect(after.deviations[0]).toBeCloseTo(20, 6);
+    expect(after.deviations[1]).toBeNull();
+
+    // Restart and sing note 0 20 cents flat.
+    session.start(2000);
+    expect(session.snapshot.deviations).toEqual([null, null]);
+    const flat = session.update(59.8, 2100);
+    expect(flat.deviations[1]).toBeNull();
+    expect(flat.deviations[0]).toBeCloseTo(-20, 6);
+    expect(flat.deviations[0]).toBeLessThan(0);
+
+    session.reset();
+    expect(session.snapshot.deviations).toEqual([null, null]);
   });
 });

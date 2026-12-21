@@ -1,4 +1,4 @@
-import { useEffect, useRef, type MutableRefObject } from "react";
+import { memo, useEffect, useRef, type MutableRefObject } from "react";
 import { HISTORY_SECONDS, type HistoryPoint } from "../audio/useMicPitch";
 import { SHUDDHA_OFFSETS, mod12, sargamDevanagari, westernName } from "../pitch/notes";
 
@@ -72,7 +72,7 @@ interface Props {
   running?: boolean;
 }
 
-export function PitchCanvas({
+function PitchCanvasComponent({
   history,
   saPitchClass,
   saMidi,
@@ -347,3 +347,5 @@ export function PitchCanvas({
     />
   );
 }
+
+export const PitchCanvas = memo(PitchCanvasComponent);
